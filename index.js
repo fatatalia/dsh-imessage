@@ -189,11 +189,23 @@ export function apply(ctx, config) {
       autoLaunch: config.autoLaunch.get(),
       healthIntervalMin: config.healthIntervalMin.get(),
     }),
+    /** 合并写入（保留当前配置里的其他键）。 */
     async update(patch) {
       const editor = ctx.get("configEditor");
       const entry = ctx.fiber?.entry;
-      if (!editor || entry === undefined) return;
+      // 2026-09-30：原来这里是 `if (!editor || entry === undefined) return;` ——
+      // 静默返回让「编辑器不可用」和「保存成功」在前端无法区分，是下面那个 bug
+      // 长期不被发现的原因。改为抛错，让失败一定可见。
+      if (!editor || entry === undefined) throw new Error("configEditor 不可用（loader entry 未挂载），配置无法保存");
       await editor.edit(entry, (current) => ({ ...current, ...patch }));
+    },
+    /** 整体替换（setConfig 用的就是 replace 语义：删掉的路由/关掉的开关必须真的消失，
+     *  merge 会让 patch 里缺失的键保留旧值 →「删路由后保存不生效」）。 */
+    async replace(section) {
+      const editor = ctx.get("configEditor");
+      const entry = ctx.fiber?.entry;
+      if (!editor || entry === undefined) throw new Error("configEditor 不可用（loader entry 未挂载），配置无法保存");
+      await editor.edit(entry, () => section);
     },
     watch(cb) {
       ctx.on("loader/volatile-update", () => { cb(scope.get()); });

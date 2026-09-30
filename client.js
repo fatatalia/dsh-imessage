@@ -102,6 +102,7 @@ window.__ModuleLoader__.load({
       const [autoLaunch, setAutoLaunch] = React.useState(true);
       const [healthIntervalMin, setHealthIntervalMin] = React.useState(5);
       const [saved, setSaved] = React.useState(false);
+      const [saveError, setSaveError] = React.useState("");
       const [loadTick, setLoadTick] = React.useState(0);
 
       // 初始加载：调 host remote 拉配置。
@@ -150,13 +151,19 @@ window.__ModuleLoader__.load({
         const payload = { routes: buildRoutes(), autoReply, streamReplies, toolCallReplies, compactionNotice, plainText, injectTimestamp, stepTimeoutSec, autoLaunch, healthIntervalMin };
         if (cmd.trim()) payload.imsgCmd = cmd.trim();
         else payload.clearImsgCmd = true;
+        setSaveError("");
         Promise.resolve()
           .then(() => setConfig(payload))
           .then(() => {
             setSaved(true);
             setTimeout(() => setSaved(false), 1500);
           })
-          .catch((e) => console.error("dsh-imessage save failed", e));
+          .catch((e) => {
+            // 2026-09-30：原来只 console.error —— 保存失败时界面毫无提示（按钮文案照旧），
+            // 用户以为存上了，重开设置才发现还是旧值。失败必须写在脸上。
+            setSaveError(e instanceof Error ? e.message : String(e));
+            console.error("dsh-imessage save failed", e);
+          });
       };
 
       const discard = () => setLoadTick((t) => t + 1);
@@ -178,7 +185,7 @@ window.__ModuleLoader__.load({
         children: [
           S.jsx("p", {
             style: { color: "var(--dsw-alias-label-secondary)", margin: "0 0 12px" },
-            children: `按 iMessage 发送者 handle 路由到不同工作区（共 ${count} 条）。存入 $DSH_HOME/settings.yaml 的 imessage 段。`,
+            children: `按 iMessage 发送者 handle 路由到不同工作区（共 ${count} 条）。保存到当前 profile 的 cordis.patch.yml（插件 Config）。`,
           }),
           S.jsx("div", {
             children: [
@@ -339,7 +346,7 @@ window.__ModuleLoader__.load({
             ],
           }),
           S.jsxs("div", {
-            style: { marginTop: 16, display: "flex", gap: 8 },
+            style: { marginTop: 16, display: "flex", gap: 8, alignItems: "center" },
             children: [
               S.jsx("button", {
                 type: "button",
@@ -355,6 +362,12 @@ window.__ModuleLoader__.load({
                 style: { padding: "6px 14px", borderRadius: 8, cursor: writable ? "pointer" : "default" },
                 children: "放弃修改",
               }),
+              saveError
+                ? S.jsx("span", {
+                    style: { color: "var(--dsw-alias-state-error-primary)", fontSize: 13 },
+                    children: `✗ 保存失败：${saveError}`,
+                  })
+                : null,
             ],
           }),
         ],

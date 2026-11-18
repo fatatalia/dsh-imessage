@@ -22,14 +22,24 @@ export const name = "dsh-imessage";
 export const inject = ["typert", "agents", "agentDefaultModel", "agentPresets", "sessions", "workspaceRegistry", "sessionPersistence", "sessionTitle", "tools"];
 
 // 插件自身 config schema（settingsPath 指向 $DSH_HOME/settings.yaml；statePath 存 sender→会话映射）。
-// 默认值基于 homedir() 推导，不写死个人路径。
+// 默认值基于 $DSH_HOME 推导（回退 homedir()/.dsh），不写死个人路径。
+//
+// ⚠️ 2026-11-04 事故：这里原本写 join(homedir(), ".dsh", ...) —— **无视 $DSH_HOME**。
+// 当晚为了验证 0.2.2 起了个临时实例（DSH_HOME=/tmp/dsh-test-022/home），它跑的会话
+// 落在临时 sessions 里，但 sender→会话映射却写进了真 ~/.dsh 的**同一份** state 文件。
+// 主实例重启后读到「指向临时库里会话」的映射 → isPersisted 查不到 → 回退到稳定 id
+// （那个 id 早已被归档）→ 新建会话。用户看到的就是「升级后 iMessage 老会话丢了，
+// 但会话文件明明还在」。改跟 $DSH_HOME 走，多实例天然隔离。
 //
 // 2026-09-24 适配 dsh 0.1.7：ctx.settings.register() 已移除，原 `imessage`
 // settings namespace 并入插件 Config；.volatile() 字段可在设置页热改，改动由
 // loader 提交进运行中的引用并广播 loader/volatile-update。
+/** dsh 的 home 根：跟随 $DSH_HOME（dsh 自己也是这么定的），否则退回 ~/.dsh。 */
+const DSH_HOME = process.env.DSH_HOME || join(homedir(), ".dsh");
+
 export const Config = z.object({
-  settingsPath: z.string().default(join(homedir(), ".dsh", "settings.yaml")),
-  statePath: z.string().default(join(homedir(), ".dsh", "imessage-gateway-state.json")),
+  settingsPath: z.string().default(join(DSH_HOME, "settings.yaml")),
+  statePath: z.string().default(join(DSH_HOME, "imessage-gateway-state.json")),
   /** 路由表：handle → 工作区路径。 */
   routes: z.dict(z.string()).default({}).volatile(),
   /** imsg CLI 调用前缀（可为 sudo 包装）。 */
@@ -47,6 +57,8 @@ export const Config = z.object({
   userTimezone: z.string().volatile(),
   /** turn 级单步超时（秒）：step 超过该时长被 dsh-turn-guard 强制 cancel；不配/0 = 不限制。 */
   stepTimeoutSec: z.number().volatile(),
+  /** 空回复最多重试几次（0 = 关闭）。只重试「正常结束但没有可见正文」的退化轮。 */
+  emptyRetryMax: z.number().volatile(),
   /** 停止指令关键词表：agent 忙碌时整条精确匹配这些词即中断当前轮；不配 = 默认多语言表（见 DEFAULT_STOP_KEYWORDS）。 */
   stopKeywords: z.array(z.string()).volatile(),
   /** 注入自愈开关：开启后启动时 + 每 healthIntervalMin 分钟检查 imsg 注入，异常自动 launch 恢复；关闭则不检查也不 launch。 */
@@ -125,11 +137,13 @@ class GatewayService extends TypertRemoteService {
     const injectTimestamp = snap?.injectTimestamp !== false;
     const userTimezone = typeof snap?.userTimezone === "string" && snap.userTimezone.trim() ? snap.userTimezone.trim() : "Asia/Shanghai";
     const stepTimeoutSec = typeof snap?.stepTimeoutSec === "number" && snap.stepTimeoutSec > 0 ? snap.stepTimeoutSec : 0;
+    const emptyRetryMax = typeof snap?.emptyRetryMax === "number" && snap.emptyRetryMax >= 0
+      ? Math.floor(snap.emptyRetryMax) : 5;
     const stopKeywords = Array.isArray(snap?.stopKeywords) ? snap.stopKeywords : undefined;
     const autoLaunch = snap?.autoLaunch !== false;
     const healthIntervalMin = typeof snap?.healthIntervalMin === "number" && snap.healthIntervalMin >= 1
       ? Math.min(Math.floor(snap.healthIntervalMin), 60) : 5;
-    return { routes, imsgCmd, autoReply, streamReplies, toolCallReplies, compactionNotice, plainText, injectTimestamp, userTimezone, stepTimeoutSec, stopKeywords, autoLaunch, healthIntervalMin, writable: true };
+    return { routes, imsgCmd, autoReply, streamReplies, toolCallReplies, compactionNotice, plainText, injectTimestamp, userTimezone, stepTimeoutSec, emptyRetryMax, stopKeywords, autoLaunch, healthIntervalMin, writable: true };
   }
 
   /** 写入配置到 settings.yaml 的 imessage 用户层。
@@ -155,13 +169,15 @@ class GatewayService extends TypertRemoteService {
       ? payload.userTimezone.trim()
       : typeof current?.userTimezone === "string" && current.userTimezone.trim() ? current.userTimezone.trim() : "Asia/Shanghai";
     const stepTimeoutSec = typeof payload?.stepTimeoutSec === "number" && payload.stepTimeoutSec > 0 ? payload.stepTimeoutSec : 0;
+    const emptyRetryMax = typeof payload?.emptyRetryMax === "number" && payload.emptyRetryMax >= 0
+      ? Math.floor(payload.emptyRetryMax) : 5;
     const stopKeywords = Array.isArray(payload?.stopKeywords)
       ? payload.stopKeywords
       : Array.isArray(current?.stopKeywords) ? current.stopKeywords : undefined;
     const autoLaunch = typeof payload?.autoLaunch === "boolean" ? payload.autoLaunch : current.autoLaunch !== false;
     const healthIntervalMin = typeof payload?.healthIntervalMin === "number" && payload.healthIntervalMin >= 1
       ? Math.min(Math.floor(payload.healthIntervalMin), 60) : 5;
-    const section = { routes, imsgCmd, autoReply, streamReplies, toolCallReplies, compactionNotice, plainText, injectTimestamp, userTimezone, stepTimeoutSec, ...(stopKeywords ? { stopKeywords } : {}), autoLaunch, healthIntervalMin };
+    const section = { routes, imsgCmd, autoReply, streamReplies, toolCallReplies, compactionNotice, plainText, injectTimestamp, userTimezone, stepTimeoutSec, emptyRetryMax, ...(stopKeywords ? { stopKeywords } : {}), autoLaunch, healthIntervalMin };
     try { console.log(`[${new Date().toLocaleString("zh-CN", { hour12: false })}] [im] setConfig: replace section=${JSON.stringify(section).slice(0, 240)}`); } catch { /* ignore */ }
     await this.scope.replace(section);
     return { ok: true };
@@ -185,6 +201,7 @@ export function apply(ctx, config) {
       injectTimestamp: config.injectTimestamp.get(),
       userTimezone: config.userTimezone.get(),
       stepTimeoutSec: config.stepTimeoutSec.get(),
+      emptyRetryMax: config.emptyRetryMax.get(),
       stopKeywords: config.stopKeywords.get(),
       autoLaunch: config.autoLaunch.get(),
       healthIntervalMin: config.healthIntervalMin.get(),

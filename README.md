@@ -4,7 +4,16 @@
 
 ## dsh 版本兼容性
 
-**要求 dsh ≥ 0.1.7-rc.1**（已在 0.1.7-rc.1 实测通过）。
+**要求 dsh ≥ 0.1.7-rc.1**。当前实际运行在 **0.2.2-rc.3** 上（2026-11-20 核对）。
+
+> 兼容性不是靠版本号猜的，三个 peer 依赖实测都满足声明范围：
+> `@deepseek-ai/cordis` `^4.0.1` → 4.1.0 · `dsh-typert-protocol` `>=0.1.0-rc.6` → 0.2.2-rc.3 ·
+> `schemastery` `>=3.18.0` → 3.19.0。
+> 运行证据：`err.log` 里 `disabling profile plugin` 重启后零新增，且「末条没有正文 → 重试 N/5」
+> 日志正常刷出 —— 说明空回复重试这条链路是活的。
+>
+> ⚠️ `dsh-typert-protocol` 的 `>=0.1.0-rc.6` 是**开放下界**，pre-1.0 的 minor 升级按 semver
+> 可以 breaking，它不提供任何保护。升级 dsh 后要真跑一次收发，不能只看版本号比对。
 
 - **`ctx.settings.register()` 已移除**（2026-09-24）：原 `imessage` settings namespace 并入插件 `Config`，可热改字段标 `.volatile()`；`inject` 去掉 `settings`。
 - **Typert strict codec 必须带 `create()` 工厂**（0.1.7 客户端校验）。

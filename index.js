@@ -283,6 +283,16 @@ export function apply(ctx, config) {
   ctx.on("dispose", () => core.stopListener());
   core.startListener().then(() => log.info("网关监听已启动")).catch((e) => log.error(`启动监听失败 ${e instanceof Error ? e.message : e}`));
 
+  // 会话事件订阅：iMessage 会话有任何输出就入队发送，不依赖 deliver 是否在跑。
+  // 取代原来的 200ms 轮询（2026-11-25 改造）。
+  ctx.on("session/event", (session, event) => {
+    try {
+      core.handleSessionEvent(session, event);
+    } catch (e) {
+      log.warn(`imessage: 会话事件处理失败: ${e instanceof Error ? e.message : e}`);
+    }
+  });
+
   // 软依赖：注册退出前检查（dsh-shutdown-hook 统一调度）。进程退出前等投递链清空，
   // 保证重启/停止时未完成的 iMessage 投递不丢失（框架强制，不依赖模型自觉）。
   // shutdown-hook 是独立插件，不强制绑定：服务存在则注册，不存在则跳过（退回无屏障原行为），

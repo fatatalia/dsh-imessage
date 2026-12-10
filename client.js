@@ -49,6 +49,16 @@ window.__ModuleLoader__.load({
             { name: "payload", wire: "payload", source: "json", codec: codec("dsh-imessage#SetPayload") }
           ],
           result: codec("dsh-imessage#SetResult")
+        },
+        {
+          // 「探测」按钮：重新探测 imsg 路径 + GUI 用户，只返回建议命令，不落盘。
+          id: "dsh-imessage#imessageGateway/probeImsgCmd",
+          service: "imessageGateway",
+          namespace: "imessageGateway",
+          method: "probeImsgCmd",
+          invocation: { kind: "direct" },
+          parameters: [],
+          result: codec("dsh-imessage#ProbeResult")
         }
       ]
     };
@@ -88,10 +98,14 @@ window.__ModuleLoader__.load({
      * 数据经 props（getConfig/setConfig remote 调用）异步拉取 + 保存。
      */
     function GatewaySection(props) {
-      const { getConfig, setConfig } = props;
+      const { getConfig, setConfig, probeImsgCmd } = props;
       const [state, setState] = React.useState({ status: "loading", writable: true });
       const [rows, setRows] = React.useState([]);
       const [cmd, setCmd] = React.useState("");
+      /** 「探测」按钮：进行中标记 + 失败原因 + 成功提示（回填后要用户自己点保存）。 */
+      const [probing, setProbing] = React.useState(false);
+      const [probeError, setProbeError] = React.useState("");
+      const [probeHint, setProbeHint] = React.useState("");
       const [autoReply, setAutoReply] = React.useState(true);
       const [streamReplies, setStreamReplies] = React.useState(true);
       const [toolCallReplies, setToolCallReplies] = React.useState(true);
@@ -166,7 +180,30 @@ window.__ModuleLoader__.load({
           });
       };
 
-      const discard = () => setLoadTick((t) => t + 1);
+      /** 「探测」：让后端重新探测 imsg 路径 + GUI 用户，结果只回填输入框，不自动保存。 */
+      const probe = () => {
+        if (probing) return;
+        setProbing(true);
+        setProbeError("");
+        setProbeHint("");
+        Promise.resolve()
+          .then(() => probeImsgCmd())
+          .then((r) => {
+            if (!r || r.probeOk !== true) {
+              setProbeError((r && r.reason) ? r.reason : "探测失败（后端未返回原因）");
+              return;
+            }
+            setCmd(r.cmd || "");
+            setProbeHint(`已探测到 ${r.cmd}（GUI 用户 ${r.guiUser || "?"}）——核对无误后点「保存」才写入配置`);
+          })
+          .catch((e) => {
+            setProbeError(e instanceof Error ? e.message : String(e));
+            console.error("dsh-imessage probe failed", e);
+          })
+          .finally(() => setProbing(false));
+      };
+
+      const discard = () => { setLoadTick((t) => t + 1); setProbeError(""); setProbeHint(""); };
       const writable = state.writable;
       const count = rows.filter((r) => r.handle.trim() && r.workspace.trim()).length;
 
@@ -208,17 +245,41 @@ window.__ModuleLoader__.load({
               }),
             ],
           }),
-          S.jsx("div", {
+          S.jsxs("div", {
             style: { marginTop: 16 },
             children: [
-              S.jsx("div", { style: { fontWeight: 500, marginBottom: 6 }, children: "imsg 命令（不配置则直接执行 imsg）" }),
-              S.jsx("input", {
-                style: { width: "100%", padding: "4px 8px", borderRadius: 6, border: "1px solid var(--dsw-alias-divider, #ddd)" },
-                placeholder: "如 sudo -u fatatalia imsg，或留空表示直接执行 imsg",
-                value: cmd,
-                disabled: !writable,
-                onChange: (e) => setCmd(e.target.value),
+              S.jsx("div", { style: { fontWeight: 500, marginBottom: 6 }, children: "imsg 命令（首次使用自动探测并保存；配错可点「探测」重新生成）" }),
+              S.jsxs("div", {
+                style: { display: "flex", gap: 8, alignItems: "center" },
+                children: [
+                  S.jsx("input", {
+                    style: { flex: 1, minWidth: 0, padding: "4px 8px", borderRadius: 6, border: "1px solid var(--dsw-alias-divider, #ddd)" },
+                    placeholder: "如 sudo -u <你的用户名> /opt/homebrew/bin/imsg；留空则下次启动自动探测",
+                    value: cmd,
+                    disabled: !writable,
+                    onChange: (e) => setCmd(e.target.value),
+                  }),
+                  S.jsx("button", {
+                    type: "button",
+                    disabled: !writable || probing,
+                    onClick: probe,
+                    style: { flex: "0 0 auto", padding: "4px 12px", borderRadius: 6, cursor: (!writable || probing) ? "default" : "pointer", whiteSpace: "nowrap" },
+                    children: probing ? "探测中…" : "探测",
+                  }),
+                ],
               }),
+              probeError
+                ? S.jsx("div", {
+                    style: { color: "var(--dsw-alias-state-error-primary)", fontSize: 13, marginTop: 6 },
+                    children: `✗ 探测失败：${probeError}`,
+                  })
+                : null,
+              probeHint
+                ? S.jsx("div", {
+                    style: { color: "var(--dsw-alias-label-tertiary)", fontSize: 12, marginTop: 6 },
+                    children: probeHint,
+                  })
+                : null,
             ],
           }),
           S.jsxs("label", {
@@ -392,6 +453,7 @@ window.__ModuleLoader__.load({
       };
       const getConfig = () => callRemote("getConfig");
       const setConfig = (payload) => callRemote("setConfig", payload);
+      const probeImsgCmd = () => callRemote("probeImsgCmd");
 
       ctx.slots.inject("settings.section", () =>
         ctx.slots.register(
@@ -400,7 +462,7 @@ window.__ModuleLoader__.load({
             id: "imessage",
             order: 20,
             label: () => "iMessage 网关",
-            inject: () => ({ getConfig, setConfig }),
+            inject: () => ({ getConfig, setConfig, probeImsgCmd }),
           },
           GatewaySection,
         ),

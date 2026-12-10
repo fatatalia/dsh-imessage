@@ -42,8 +42,13 @@ export const Config = z.object({
   statePath: z.string().default(join(DSH_HOME, "imessage-gateway-state.json")),
   /** 路由表：handle → 工作区路径。 */
   routes: z.dict(z.string()).default({}).volatile(),
-  /** imsg CLI 调用前缀（可为 sudo 包装）。 */
-  imsgCmd: z.string().default("imsg").volatile(),
+  /**
+   * imsg CLI 调用前缀（可为 sudo 包装）。
+   * 默认 **空串** = 用户没配过：启动时自动探测并构造完整命令（如
+   * `sudo -u <GUI用户> /opt/homebrew/bin/imsg`）写回本字段持久化，之后重启一律直接用。
+   * 注意别把默认值写成 `"imsg"`：那样永远看不出「有没有配过」，首探就永远不触发。
+   */
+  imsgCmd: z.string().default("").volatile(),
   autoReply: z.boolean().default(true).volatile(),
   streamReplies: z.boolean().volatile(),
   toolCallReplies: z.boolean().volatile(),
@@ -81,6 +86,7 @@ function parseObj() {
 const getResultSchema = parseObj();
 const setPayloadSchema = parseObj();
 const setResultSchema = parseObj();
+const probeResultSchema = parseObj();
 
 /** 注册给 API gateway 的远程方法清单（Typert MANIFEST）。 */
 const MANIFEST = {
@@ -113,6 +119,17 @@ const MANIFEST = {
       ],
       result: { mode: "strict", typeSymbol: "dsh-imessage#SetResult", schema: setResultSchema, create: () => setResultSchema },
     },
+    {
+      // 设置页「探测」按钮：重新探测 imsg 二进制与 GUI 用户，返回构造好的命令串。
+      // 只回填输入框、不落盘（用户看一眼再点保存），落盘仍走上面的 setConfig。
+      id: "dsh-imessage#imessageGateway/probeImsgCmd",
+      service: "imessageGateway",
+      namespace: "imessageGateway",
+      method: "probeImsgCmd",
+      invocation: { kind: "direct" },
+      parameters: [],
+      result: { mode: "strict", typeSymbol: "dsh-imessage#ProbeResult", schema: probeResultSchema, create: () => probeResultSchema },
+    },
   ],
   model: { services: [], events: [], objects: [] },
 };
@@ -122,6 +139,8 @@ class GatewayService extends TypertRemoteService {
   constructor(ctx, scope) {
     super(ctx, "imessageGateway");
     this.scope = scope;
+    /** 由 apply() 在 core 创建后回填（探测要复用 core 的 GUI 用户缓存与日志）。 */
+    this.core = null;
   }
 
   /** 返回当前 resolved 配置 + 可写标记。 */
@@ -158,7 +177,7 @@ class GatewayService extends TypertRemoteService {
       : current.routes && typeof current.routes === "object" ? current.routes : {};
     const imsgCmd = payload?.clearImsgCmd
       ? ""
-      : typeof payload?.imsgCmd === "string" ? payload.imsgCmd : typeof current.imsgCmd === "string" ? current.imsgCmd : "imsg";
+      : typeof payload?.imsgCmd === "string" ? payload.imsgCmd : typeof current.imsgCmd === "string" ? current.imsgCmd : "";
     const autoReply = typeof payload?.autoReply === "boolean" ? payload.autoReply : current.autoReply !== false;
     const streamReplies = typeof payload?.streamReplies === "boolean" ? payload.streamReplies : current.streamReplies !== false;
     const toolCallReplies = typeof payload?.toolCallReplies === "boolean" ? payload.toolCallReplies : current.toolCallReplies !== false;
@@ -181,6 +200,27 @@ class GatewayService extends TypertRemoteService {
     try { console.log(`[${new Date().toLocaleString("zh-CN", { hour12: false })}] [im] setConfig: replace section=${JSON.stringify(section).slice(0, 240)}`); } catch { /* ignore */ }
     await this.scope.replace(section);
     return { ok: true };
+  }
+
+  /**
+   * 设置页「探测」按钮：重新探测 imsg 二进制 + GUI 用户，返回构造好的命令串。
+   * **只回填不落盘**（用户核对后照常点「保存」，走 setConfig 持久化）。
+   * RPC 外层恒定 ok:true —— 探测失败是业务结果不是调用失败，放在 probeOk/reason 里，
+   * 免被 client 的 callRemote 当成异常吞掉原因。
+   */
+  async probeImsgCmd() {
+    if (!this.core) return { ok: true, probeOk: false, cmd: "", reason: "网关核心尚未初始化，稍等几秒再点", imsgBin: null, guiUser: null };
+    // 打来源标记：只有这里与 ensureImsgCmd 会探测，日志里能分清「用户点了按钮」和「启动自动探测」。
+    try { console.log(`[${new Date().toLocaleString("zh-CN", { hour12: false })}] [im] 设置页「探测」按钮被点击：仅重新生成命令，不落盘（配置不因此改变）`); } catch { /* ignore */ }
+    const r = await this.core._probeImsgCommand();
+    return {
+      ok: true,
+      probeOk: !!r?.ok,
+      cmd: r?.cmd ?? "",
+      reason: r?.reason ?? "",
+      imsgBin: r?.imsgBin ?? null,
+      guiUser: r?.guiUser ?? null,
+    };
   }
 }
 
@@ -229,7 +269,7 @@ export function apply(ctx, config) {
     },
   };
   // 配置 remote（配置页读写）
-  new GatewayService(ctx, scope);
+  const gatewayService = new GatewayService(ctx, scope);
   ctx.effect(() => ctx.typert.register(MANIFEST), "dsh-imessage: typert manifest");
 
   // 启动 iMessage 网关监听（RPC watch.subscribe + 投递 + 自动回复）。
@@ -269,7 +309,13 @@ export function apply(ctx, config) {
     log,
     settingsPath: config.settingsPath,
     statePath: config.statePath,
+    // 首探落盘通道：写的是插件 Config（profile 的 cordis.patch.yml），与设置页保存同一套机制。
+    saveConfig: (patch) => scope.update(patch),
+    // 配置读取通道：GatewayCore 内部（ensureImsgCmd / _launchInjection）随时直接读当前配置，
+    // 不再依赖「applyConfig 有没有先跑过」这一时序假设。
+    readConfig: () => scope.get(),
   });
+  gatewayService.core = core;
   // ── 0.1.7 修复：必须显式喂一次初始配置 ──────────────────────────────────
   // 配置来源已从 settings.yaml 文本改为插件 Config 的 volatile 字段，
   // 但 GatewayCore 的构造函数仍带着旧默认值（toolCallReplies = true 等）。
@@ -281,7 +327,16 @@ export function apply(ctx, config) {
   core.applyConfig(scope.get());
   log.info(`配置已初始化: routes=${Object.keys(core.routes).length}条 autoReply=${core.autoReply} streamReplies=${core.streamReplies} toolCallReplies=${core.toolCallReplies} compactionNotice=${core.compactionNotice}`);
   ctx.on("dispose", () => core.stopListener());
-  core.startListener().then(() => log.info("网关监听已启动")).catch((e) => log.error(`启动监听失败 ${e instanceof Error ? e.message : e}`));
+  // 时序（2026-12-10 核对）：上面的 core.applyConfig(scope.get()) 是**同步**执行的，
+  // 早于下面的 ensureImsgCmd / startListener；但「谁先跑」不该由调用顺序保证 ——
+  // GatewayCore 现在持有 readConfig，ensureImsgCmd 与 _launchInjection 每次都直接向配置要值，
+  // 配置非空（如 imsgCmd: sudo -u <user> ...）就绝不探测、绝不写盘。
+  // 首次使用（配置里 imsgCmd 为空）→ 探测并落盘，然后才起监听；
+  // 已有配置则 ensureImsgCmd 立即返回，一个字不动、不再探测。探测失败不阻塞启动。
+  core.ensureImsgCmd()
+    .then(() => core.startListener())
+    .then(() => log.info("网关监听已启动"))
+    .catch((e) => log.error(`启动监听失败 ${e instanceof Error ? e.message : e}`));
 
   // 会话事件订阅：iMessage 会话有任何输出就入队发送，不依赖 deliver 是否在跑。
   // 取代原来的 200ms 轮询（2026-11-25 改造）。

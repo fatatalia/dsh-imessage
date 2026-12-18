@@ -31,7 +31,7 @@ dsh web 进程（LaunchDaemon，KeepAlive）
     │   ├── watch.subscribe 订阅 → 收到外部消息（过滤 is_from_me）
     │   ├── 按 sender handle 查路由表 → 定位工作区
     │   ├── 停止指令拦截（busy 时整条精确命中 → cancel + 清排队）
-    │   ├── 会话重建拦截（整条精确命中 → 备份 + 归档 → 下条消息开新会话）
+    │   ├── 会话重建拦截（整条精确命中 → 释放旧 agent + 备份 + 归档 → 下条消息换新 id）
     │   ├── agents.create/resume + followup 投递 → 取回复
     │   ├── session/event 订阅 → 出站队列（FIFO）→ assistant 回复 / 🔧 工具提示 / 压缩进度
     │   └── RPC send 回发  → 自动回复
@@ -40,15 +40,15 @@ dsh web 进程（LaunchDaemon，KeepAlive）
 ```
 
 - **入站**：`imsg rpc` 订阅全部会话，流式推送新消息
-- **路由**：`settings.yaml` 的 `imessage:` 段 → `routes`（handle → 工作区路径）
-- **固定会话**：同一 sender 固定同一 session（id 按 handle 哈希稳定）；live 复用 / resume / create
+- **路由**：`settings.yaml` 的 `imessage:` 段 → `routes`（handle → 工作区路径）。key 可用英文或中文逗号分隔多个 handle（同一 key 共用该工作区）；重复 handle 以先出现者为准并告警
+- **会话复用**：同一工作区共用一个会话，标题固定为 `iMessage`（默认 id `imessage-<工作区目录名>`）；映射 id 未归档且 live/persisted 就复用，否则分配新 id 后 resume / create（见「会话重建」节）
 - **停止指令**：agent 忙碌时整条消息精确命中停止词（多语言词表，含 `/stop`）→ 立即中断当前轮并作废排队消息，无需 web 停止按钮（详见下文「停止指令」节）
-- **会话重建**：整条消息精确命中重建词（多语言词表）→ 备份并归档当前会话、作废排队消息，**下一条消息**开启全新会话（详见下文「会话重建」节）
+- **会话重建**：整条消息精确命中重建词（多语言词表）→ 释放旧 agent、备份并归档当前会话、作废排队消息，**下一条消息**用新 id 开启全新会话（详见下文「会话重建」节）
 - **归档迁移**：原会话被 UI 归档后不再 resume，自动新建会话并持久化映射（`~/.dsh/imessage-gateway-state.json`），新消息延续新会话
 - **压缩通知**：上下文压缩（自动触发，就发生在对话进行中）时，把「正在压缩」与压缩量／失败原因发到 iMessage（详见下文「上下文压缩通知」节）
 - **已读回执**：收到外部消息后立即发 read（`imsg status --json` 探测 `read_receipts`，支持才启用）
 - **typing（keepalive 机制，与 OpenClaw 一致）**：收到消息即发 `typing: true`，此后每 3s 续发一次刷新 iOS 显示；deliver 完成（或同 sender 并发全部结束）时清除定时器并发一次 `typing: false`。经 `_typingChain` 串行保证 on/off 顺序；不再按 `step/start|step/end` 事件开关
-- **出站**：RPC `send`；网关以 root 运行时经 `sudo -u <user>` 降级执行
+- **出站**：RPC `send`；网关以 root 运行时经 `sudo -u <user>` 降级执行。`plainText` 默认开启，出口统一把 Markdown 转纯文本并剥除 emoji（防 macOS Messages 渲染带 emoji 的富文本闪退）
 - **共存**：与 OpenClaw 各自多读 chat.db，互不互斥（同一消息两边都可能回复）
 
 ## 目录
@@ -82,11 +82,11 @@ imessage:
   #   - "stop"
   # rebuildKeywords:               # 可选：覆盖默认重建词表（不配 = 内置多语言表，见下节）
   #   - "重建会话"
-  # rebuildBackup: true            # 重建时先备份会话目录到 ~/.dsh/sessions-backup/（默认开；归档不可逆）
+  # rebuildBackup: true            # 重建时先备份会话目录到 ~/.dsh/sessions-backup/（默认开）
   compactionNotice: true           # 上下文压缩时把过程与结果发到 iMessage（含失败原因；默认开）
 ```
 
-运行时状态（勿手改）：`~/.dsh/imessage-gateway-state.json`（sender → 当前会话 id）。
+运行时状态（勿手改）：`~/.dsh/imessage-gateway-state.json`（workspace → 当前会话 id，以及 sessionSenders）。
 
 ### 运行环境配置（环境变量）
 
@@ -137,9 +137,9 @@ agent 处理中（busy）时，向 iMessage 发送整条精确匹配停止词的
   - 印地：`रुको`；阿拉伯：`توقف`
 - **自定义**：`imessage.stopKeywords`（字符串数组）配置后**整体覆盖**默认表（settings.yaml 手改；配置页暂未加 UI，热更新即生效）
 
-## 会话重建（备份归档 + 翻新）
+## 会话重建（释放旧 agent + 备份归档 + 换新 id）
 
-会话历史过长、或想彻底甩掉旧上下文时，向 iMessage 发送整条精确匹配重建词的消息即可：**备份并归档当前会话 → 下一条消息自动开启全新会话**。GUI 里点「归档 / 新建」能做同样的事，这个关键词是给消息通道用的。
+会话历史过长、或想彻底甩掉旧上下文时，向 iMessage 发送整条精确匹配重建词的消息即可：**释放旧 agent → 备份 → 归档当前会话 → 下一条消息用新会话 id 开启全新会话**。GUI 里点「归档 / 新建」能做同样的事，这个关键词是给消息通道用的。
 
 - **触发**：消息整条命中重建词表。**不要求 agent 忙碌**——任何时刻都能翻新
 - **匹配规则**：与停止指令共用 `normalizeKeyword`（小写 / 统一撇号 / 折叠空白 / 去尾部标点）后**精确匹配**——`"重建会话。"`、`"Rebuild Session!"` 都触发；`"我要重建会话"`、`"重建会话吧"` **不触发**（精确匹配的代价：关键词出现在句子里不算）
@@ -147,12 +147,14 @@ agent 处理中（busy）时，向 iMessage 发送整条精确匹配停止词的
   - 中文：`重建会话` `重开会话` `重新开会话` `重置会话` `新会话` `新建会话` `换个会话` `换会话` `重来`
   - 英文：`rebuild session` `reset session` `new session` `restart session` `new chat` `reset chat`
 - **自定义**：`imessage.rebuildKeywords`（字符串数组）整体覆盖默认表；`imessage.rebuildBackup: false` 关闭备份
-- **行为（三步）**：
-  1. 中断该 sender 正在跑的轮次（不能一边往旧会话写、一边把它归档）
-  2. 备份到 `~/.dsh/sessions-backup/<会话 id>-<时间戳>/`，再归档会话
-  3. 清空 sender → 会话映射并落盘；**不预建空会话**，下一条消息交给既有的「归档迁移」逻辑新建（复用 agentOptions / 工作区归属 / 标题，避免两份逻辑分叉）
-- **备份**：归档**不可逆**（dsh 无 unarchive 能力），备份是唯一保险；备份失败只告警，不阻塞重建
-- **为什么归档两个候选**：`_deliver` 的候选顺序是 `[sessionMap[sender], sessionIdFor(sender)]`（后者是按 handle 哈希的稳定 id）。只归档映射 id 会让投递**回退到稳定 id 会话**，等于没重建
+- **行为（四步）**：
+  1. 中断正在跑的轮次（`cancel({kind:'disposed'})` 并等 idle，不能一边往旧会话写、一边把它归档）
+  2. 释放本网关持有的旧 agent：对 `agents.create/resume` 返回的 `AgentHandle` 调 `dispose()`（停 loop、等退出、注销 agent、关闭写句柄；**不删会话文件**）。不是本网关创建的活会话（如 web 侧持有、没有 handle）只能 cancel 等 idle。**有 handle 释放失败就中止重建**：不归档、不清空映射，回执写明失败，等下次重试
+  3. 备份到 `~/.dsh/sessions-backup/<会话 id>-<时间戳>/`（`rebuildBackup: false` 则跳过），再 `archiveSession`；备份失败或归档失败只告警并写进回执，不抛崩整个重建
+  4. 清空 `sessionMap[workspace]` 与旧候选的 `sessionSenders` 并落盘；**不预建空会话**，下一条消息交给既有投递逻辑新建（复用 agentOptions / 工作区归属 / 标题，避免两份逻辑分叉）
+- **归档是保留，不是删除**：旧会话留在归档列表（web 的归档区能看到），会话文件原样留在 `~/.dsh/sessions/`，**绝不 unarchive、绝不删旧目录**；备份只额外留一份在 `~/.dsh/sessions-backup/`
+- **会话 id 规则（`allocateSessionId`）**：默认用稳定 id `imessage-<工作区目录名>`（目录名转小写、非字母数字转 `-`，如 `imessage-mayacode`），仅当它**未被归档、非 live、也不在持久化里**才用；否则生成 `imessage-<工作区目录名>-<YYYYMMDD-HHmmss>`（本地时间、小写、无冒号），仍冲突就追加 `-2`、`-3`…。下一条消息先看 `sessionMap[workspace]`：未归档且 live/persisted 才复用，否则一律走上述分配，**绝不复用已归档的旧 id**
+- **为什么归档两个候选**：候选是 `[sessionMap[workspace], sessionIdFor(workspace)]` 去重后的两个 id（映射 id 可能是历史哈希值或带时间戳的 id，稳定 id 是 `imessage-<工作区>`）。只归档映射 id 会让稳定 id 会话漏网继续被复用，等于没重建
 - **为什么在入链之前拦截**：与停止指令同因——串行链会让指令排队等前一条 deliver 跑完（可能几十秒）。命中即递增 `_deliverGeneration` 作废排队消息：那些消息属于即将被归档的会话，投递只会写进一个用户再也看不到的地方
 - **与 `/compact` 的区别**：手动 `/compact`（`ctx.compaction.compactNow`）选区间时 `retainTokens` **硬编码 0**，只保留最后一个 surface 节点 ⇒ 被压缩区间几乎覆盖整个会话，成功率**高于**自动压缩（自动路径保留量由 `contextWindow × retainRatio` 决定，区间窄，最容易撞上收益判定）。但会话太短时摘要自身（约 6000 token）仍可能不小于被压缩内容而整次丢弃。重建会话直接换一个干净会话，不受此限
 
@@ -165,12 +167,12 @@ agent 处理中（busy）时，向 iMessage 发送整条精确匹配停止词的
 | 阶段 | 入口 | 说明 |
 |---|---|---|
 | 入站 | `imsg rpc --json` → `watch.subscribe` | 过滤 `is_from_me`，按 handle 查路由表 |
-| 排队 | `_onNotification` → 停止 / 重建指令拦截 → per-sender `_deliverChains` | 同一 sender 的 deliver 串行；两条指令必须在**入链之前**拦 |
-| 执行 | `agents.create/resume` + `followup` | 会话 id 按 handle 哈希稳定，一律 `-gw` 后缀 |
+| 排队 | `_onNotification` → 停止 / 重建指令拦截 → per-workspace `_deliverChains` | 同一工作区的 deliver 串行（不同 alias 共用同一链）；两条指令必须在**入链之前**拦 |
+| 执行 | `agents.create/resume` + `followup` | 会话 id 为 `imessage-<工作区>`（被归档/占用后换时间戳 id）；handle 记入 `_agentHandles` 供重建时释放 |
 | 产出 | `session/event` → `handleSessionEvent` | 与 deliver 是否在跑**无关**（见下节） |
 | 出站 | `_enqueue` → `_outbox` → `_pump` → RPC `send` | 单消费者串行发出；进程退出前 `drain()` 等清空 |
 
-**两条不同的链，不要混**：`_deliverChains` 管「同一 sender 的消息按序投给 agent」，`_outbox` / `_pump` 管「会话产出的消息按序发给手机」。前者还在，后者是新加的。
+**两条不同的链，不要混**：`_deliverChains` 管「同一工作区的消息按序投给 agent」，`_outbox` / `_pump` 管「会话产出的消息按序发给手机」。前者还在，后者是新加的。
 
 ### 出站队列（`_enqueue` / `_pump`）
 
@@ -186,12 +188,12 @@ agent 处理中（busy）时，向 iMessage 发送整条精确匹配停止词的
 
 原来 `_deliver` 里起 `setInterval(() => this._syncStream(agent, sender), 200)`，靠 `_streamSeenSeq` 游标过滤新事件。
 
-**病根：`deliver` 不启动就没有轮询。** 子代理完成通知、外部投进 `-gw` 会话的 followup、定时任务这些**非 iMessage 入站**触发的轮次，没人看会话事件，产出永远发不出去 —— 会话里明明有回复，手机上什么都没有，且零报错。2026-11-25 17:15 那次漏发就是它。
+**病根：`deliver` 不启动就没有轮询。** 子代理完成通知、外部投进 iMessage 会话的 followup、定时任务这些**非 iMessage 入站**触发的轮次，没人看会话事件，产出永远发不出去 —— 会话里明明有回复，手机上什么都没有，且零报错。2026-11-25 17:15 那次漏发就是它。
 
 现在 `index.js` 订阅 `ctx.on("session/event", (session, event) => core.handleSessionEvent(session, event))`，`handleSessionEvent` 只做三件事：
 
 1. `senderOfSession(sid)` 反查 handle —— 反查不到**直接返回**
-2. `sid.endsWith('-gw')` 双保险 —— 映射里混进别的会话也跳过
+2. `sid.startsWith('imessage-')` 双保险 —— 映射里混进别的会话也跳过
 3. 按事件类型分派，**全部经 `_enqueue`**
 
 | 事件 | 动作 | 开关 |
@@ -201,7 +203,7 @@ agent 处理中（busy）时，向 iMessage 发送整条精确匹配停止词的
 | `compaction/start` `summary` `end` | 压缩开始 / 统计 / 成败 | `compactionNotice` |
 | `turn/end` 且 `reason.kind=max-tokens` | `_sendNotice` 补截断提示 | `streamReplies` |
 
-**为什么不会误发**：`sessionMap` 只在 iMessage 入站时写（`_deliver` 里候选会话选中后）。Web GUI 会话、`fata_session_create` 的兄弟会话、子代理会话、心跳的 `heartbeat-xxx` 会话都不在映射里，天然被排除；`-gw` 后缀是第二道。
+**为什么不会误发**：`sessionMap` 只在 iMessage 入站时写（`_deliver` 里候选会话选中后）。Web GUI 会话、`fata_session_create` 的兄弟会话、子代理会话、心跳的 `heartbeat-xxx` 会话都不在映射里，天然被排除；前缀检查是第二道（认 `imessage-` 新 id 和 `gateway-*-gw` 旧 id，升级后旧会话仍能正常回发）。
 
 **没有 `_streamSeenSeq` 兜底了，重放风险已核实为零**：旧轮询按 seq 单调去重，新路径唯一防护是「框架保证每个事件只发布一次」。在 `dsh-session` 源码里核过：
 
@@ -226,7 +228,7 @@ agent 处理中（busy）时，向 iMessage 发送整条精确匹配停止词的
   - 成功：`✅ 上下文已压缩：<N> 项 / 约 <M> tokens`
   - 失败：`⚠️ 上下文压缩失败：<人话原因>（本次未改动上下文）`，例如「摘要不比被压缩的内容小，上下文保持原样（压缩区间太窄，最常见）」
 - **开关**：`imessage.compactionNotice`（默认 `true`，配置页可切）。关闭后压缩成败**完全静默**（即此功能之前的行为）
-- **只报本通道的会话**：只认 `sessionMap` 里登记的 `-gw` 会话，Web GUI / 兄弟会话 / 子代理 / 心跳（`heartbeat-xxx`）的压缩不会打扰手机
+- **只报本通道的会话**：只认 `sessionMap` 里登记的 `imessage-` 会话，Web GUI / 兄弟会话 / 子代理 / 心跳（`heartbeat-xxx`）的压缩不会打扰手机
 - **为什么不做「发关键词触发压缩」**：手动压缩要求 agent **空闲且无 open turn**（`compactNow` 走 `runMaintenance`，phase 非 idle 直接 `busy`），而自动压缩反过来**必须**在 turn 内（`owner` 非空分支强制 `openTurn !== null`）；两者时点互斥，手动路径只在两轮之间可用，收益远小于自动路径的可观测性
 - **`error` 是字符串不是错误码**：`compaction/end` 的 `error` 由 `errorChain(error)` 产出，无结构化 code，只能按子串归类（`COMPACTION_ERROR_HINTS`）；未命中则原样透出并截断 160 字，保底仍可诊断
 
@@ -242,7 +244,7 @@ agent 处理中（busy）时，向 iMessage 发送整条精确匹配停止词的
 - **agents.create/resume 双版本兼容**（dsh 0.1.5 起需 `ownerCtx` 第一参，0.1.2 为单参 options）：按函数形参个数探测（`create.length >= 2`）包装，同一 bundle 双版本通用（2026-09-10 适配）
 - create/resume 判断：先查 `sessionPersistence.list()` 是否有该 id，有则 `resume`，无则 `create`——避免 create 同 id 造成 id collision
 - 改代码后重启 web 生效（web profile 的 HMR 已禁用）
-- **投递串行链**：同一 sender 的 deliver 串行执行。**（历史注记）**这条链是当年为「并发 deliver 互相覆盖 `_streamSeenSeq` 序号表、导致从 seq 0 全量重发整个会话历史」那个事故（一次 379 条）引入的；2026-11-25 流式发送改由 `session/event` 订阅驱动后 `_streamSeenSeq` 已整个删除，但**串行本身仍然必要**——它保证同一号码连发的多条消息按到达顺序进入对话，回复顺序才与提问顺序一致。**停止指令与会话重建指令都必须在入链之前拦截**——串行链会让指令排队等前一条 deliver 完成，等轮到它时 agent 已 idle（停止）或旧会话已被写脏（重建）；排队消息用 deliver 代次（`_deliverGeneration`）作废，拦截后旧代次消息直接丢弃
+- **投递串行链**：同一工作区的 deliver 串行执行（不同 alias 共用同一条链）。**（历史注记）**这条链是当年为「并发 deliver 互相覆盖 `_streamSeenSeq` 序号表、导致从 seq 0 全量重发整个会话历史」那个事故（一次 379 条）引入的；2026-11-25 流式发送改由 `session/event` 订阅驱动后 `_streamSeenSeq` 已整个删除，但**串行本身仍然必要**——它保证同一号码连发的多条消息按到达顺序进入对话，回复顺序才与提问顺序一致。**停止指令与会话重建指令都必须在入链之前拦截**——串行链会让指令排队等前一条 deliver 完成，等轮到它时 agent 已 idle（停止）或旧会话已被写脏（重建）；排队消息用 deliver 代次（`_deliverGeneration`）作废，拦截后旧代次消息直接丢弃
 - **新插件项目必须建依赖软链**（否则 import `@deepseek-ai/*` 报 ERR_MODULE_NOT_FOUND）：
   ```sh
   mkdir -p node_modules && ln -sfn /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai node_modules/@deepseek-ai
